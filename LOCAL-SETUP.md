@@ -13,8 +13,8 @@ npm_config_cache="$PWD/.cache/npm" \
 dsh web --no-open --port 3080
 ```
 
-Refresh the page and open **Settings → Image size**. Every provider is Off by
-default.
+Refresh the page and open **Plugins → dsh-image-edge-cap**. Every provider
+has no limits by default.
 
 Keep the package folder in place if the profile manager installed it as a
 link. After editing `client/index.mjs`, run `npm run build` and restart the
@@ -23,7 +23,7 @@ profile: the browser bundle is cached until the server restarts.
 ## Test against several DSH versions
 
 ```bash
-for v in 0.2.0-rc.1 0.2.0-rc.2 0.2.1-alpha.1; do
+for v in 0.2.0-rc.1 0.2.0-rc.2 0.2.1-rc.2; do
   npm install --prefix "/tmp/dsh-$v" "@deepseek-ai/dsh@$v" --ignore-scripts --no-audit --no-fund
   DSH_TEST_HARNESS_ENTRY="/tmp/dsh-$v/node_modules/@deepseek-ai/dsh/lib/bin.js" npm run test:integration
 done
@@ -61,6 +61,15 @@ machine. Append to `$DSH_HOME/profiles/web/cordis.patch.yml` (replace the
           - { id: cc/claude-test-a, name: Claude Test A }
           - { id: cc/claude-test-b, name: Claude Test B }
           - { id: cx/gpt-test, name: GPT Test }
+      e2e-cf:
+        displayName: E2E Cloudflare
+        apiKeyEnv: IEC_E2E_FAKE_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:9/v1
+        defaultInput: [text, image]
+        models:
+          - { id: "@cf/deepseek-ai/deepseek-v4", name: DeepSeek V4 (CF) }
+          - { id: "@cf/zai/glm-5.3", name: GLM 5.3 (CF) }
 ```
 
 Start it and run the browser smoke test (needs Google Chrome or Chromium):
@@ -68,21 +77,26 @@ Start it and run the browser smoke test (needs Google Chrome or Chromium):
 ```bash
 IEC_E2E_FAKE_KEY=fake dsh web --no-open --port 18765
 # in another terminal, with the URL dsh printed (including ?token=…):
-DSH_E2E_URL='http://127.0.0.1:18765/?token=…' DSH_E2E_PROVIDER=e2e-router npm run test:e2e
+DSH_E2E_URL='http://127.0.0.1:18765/?token=…' DSH_E2E_PROVIDER=e2e-cf \
+  DSH_E2E_MODEL='@cf/deepseek-ai/deepseek-v4' npm run test:e2e
 ```
 
-To check persistence after a restart (or a remove/reinstall), restart DSH and
-run it again in verify-only mode:
+It sets All models max edge 2000 and that model's max images 32, saves,
+reloads and reads them back. To check persistence after a restart (or a
+remove/reinstall), restart DSH and run it again in verify-only mode:
 
 ```bash
-DSH_E2E_URL='…' DSH_E2E_EXPECT='e2e-router=1 model capped at 2000 px' npm run test:e2e
+DSH_E2E_URL='…' DSH_E2E_EXPECT='e2e-cf=all models ≤ 2000 px · 1 model set individually' npm run test:e2e
 ```
 
-`DSH_E2E_SHOTS=/some/dir` saves screenshots, and `CHROME=/path/to/chrome`
-selects the browser.
+After `dsh plugin --profile web remove dsh-image-edge-cap` and a restart,
+`DSH_E2E_ABSENT=1` checks that the page is gone. `DSH_E2E_SHOTS=/some/dir`
+saves screenshots, and `CHROME=/path/to/chrome` selects the browser.
 
 ## Reproducing the original failure
 
-To confirm the fix on a real stuck session, **copy its session folder first**,
-then reopen the copy on a capped Claude route and send `continue`. Never
+To confirm the fix on a real stuck session, **copy its session folder first**.
+Then reopen the copy on a limited route and send `continue`: a capped Claude
+route for the 2000 px error, or Max images 32 for Workers AI's
+"too many images (max 32)". Never
 package or commit real session history or screenshots.

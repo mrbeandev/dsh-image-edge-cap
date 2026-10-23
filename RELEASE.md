@@ -1,10 +1,14 @@
 # Release checklist
 
-## Current release: 0.1.0 (not yet published)
+## Current release: 0.2.0 (not yet published)
 
-`dsh-image-edge-cap` is a new package. The repository is
-`https://github.com/mrbeandev/dsh-image-edge-cap`, and the package is
-MIT-licensed. The owner publishes manually.
+Published versions: 0.1.0. Version 0.2.0 adds the per-model **Max images**
+limit (for Cloudflare Workers AI's 32-image cap) and per-model max edge. It
+moves the settings to the plugin's own page under Plugins, and keeps 0.1.x
+rules working until a provider is saved.
+
+The repository is `https://github.com/mrbeandev/dsh-image-edge-cap`, and the
+package is MIT-licensed. The owner publishes manually.
 
 `prepublishOnly` runs the release gate (`scripts/check-release.mjs`). The gate
 blocks a publish if any of these is true:
@@ -48,7 +52,7 @@ dry run does not authenticate or publish.
 
 1. `npm view dsh-image-edge-cap` shows the new version.
 2. In a disposable `DSH_HOME`: `dsh plugin --profile web add dsh-image-edge-cap`,
-   restart, open **Settings → Image size**, save a rule, restart again, and
+   restart, open **Plugins → dsh-image-edge-cap**, save a limit, restart again, and
    confirm it persisted.
 3. `dsh plugin --profile web remove dsh-image-edge-cap`, restart, and confirm
    the tab is gone and DSH starts normally.

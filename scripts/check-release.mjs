@@ -32,7 +32,7 @@ check(pkg.author !== undefined, 'author is required');
 check(pkg.dependencies === undefined || Object.keys(pkg.dependencies).length === 0, 'runtime dependencies are not allowed; harness packages come from the running dsh');
 check(pkg.dsh?.bundle?.patch === './cordis.patch.yml', 'dsh.bundle.patch must be ./cordis.patch.yml');
 check(pkg.dsh?.client?.platform === 'web', 'dsh.client.platform must be web');
-for (const injected of ['@deepseek-ai/dsh-client-ui-settings', '@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-api-session-controller']) {
+for (const injected of ['@deepseek-ai/dsh-client-ui-settings', '@deepseek-ai/dsh-client-ui-plugin-manager', '@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-api-session-controller']) {
   check(pkg.dsh?.client?.inject?.includes(injected), `dsh.client.inject must include ${injected} (the Settings tab uses it)`);
 }
 
@@ -89,7 +89,7 @@ try {
   problems.push(`npm pack --dry-run failed: ${error.message}`);
 }
 if (packed.length > 0) {
-  const required = ['index.mjs', 'cap.mjs', 'client/index.mjs', 'lib/client.js', 'package.json', 'README.md', 'LICENSE', 'cordis.patch.yml'];
+  const required = ['index.mjs', 'cap.mjs', 'icon.svg', 'client/index.mjs', 'lib/client.js', 'package.json', 'README.md', 'LICENSE', 'cordis.patch.yml'];
   for (const file of required) check(packed.includes(file), `packed artifact is missing ${file}`);
   const forbidden = /\.(zstd|jsonl|tgz|log|png)$|(^|\/)(fixtures|\.private|\.env|\.cache|\.e2e)(\/|$)|\.npmrc$|(^|\/)INFO\.md$|LOCAL-SETUP\.md$/;
   for (const file of packed) check(!forbidden.test(file), `packed artifact must not contain ${file}`);

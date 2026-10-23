@@ -3,7 +3,10 @@ import { createRequire } from 'node:module';
 import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { capFor, capTarget, DEFAULT_MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, MIN_IMAGE_EDGE } from './cap.mjs';
+import {
+  capTarget, limitImages, resolveLimits,
+  DEFAULT_MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, MAX_IMAGES_LIMIT, MIN_IMAGE_EDGE,
+} from './cap.mjs';
 
 export const name = 'dsh-image-edge-cap';
 export const inject = ['llm'];
@@ -13,7 +16,7 @@ const ORIGINAL = Symbol.for('cordis.original');
 const WRAPPED = Symbol.for('dsh-image-edge-cap.wrapped');
 
 /** DSH releases this version was tested against (unit tests plus a real Cordis mount). */
-export const TESTED_DSH_VERSIONS = Object.freeze(['0.2.0-rc.1', '0.2.0-rc.2']);
+export const TESTED_DSH_VERSIONS = Object.freeze(['0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-rc.2']);
 
 /**
  * Versions accepted without `allowUntestedHarness`. The request-image path
@@ -74,7 +77,8 @@ export function harnessRoot(entry) {
 }
 
 /**
- * One provider's rule:
+ * One 0.1.x provider rule (field `providers`), still read so existing setups
+ * keep working until the provider is saved from the new page:
  * - `mode`: `off` (default), `all` models of the provider, or only `selected` models;
  * - `models`: model ids capped in `selected` mode;
  * - `maxImageEdge`: longest side, in pixels, of every image sent on a capped route.
@@ -91,16 +95,40 @@ export function ruleSchema(z) {
 }
 
 /**
- * This entry's Config. `providers` is volatile: Settings edits it and changes
- * apply to the next request without a restart.
+ * Limits for one model (or `*` = every model of the provider). A field that
+ * is absent inherits the provider's `*` value; 0 turns it off explicitly.
+ */
+export function limitSchema(z) {
+  return z.object({
+    maxImageEdge: z.union([z.const(0), z.natural().min(MIN_IMAGE_EDGE).max(MAX_IMAGE_EDGE)])
+      .description('Longest side, in pixels, of each image sent (0 = off).'),
+    maxImages: z.natural().max(MAX_IMAGES_LIMIT)
+      .description('Newest distinct images kept in each request (0 = off).'),
+  });
+}
+
+/** One provider in the 0.2 form: limits keyed by model id, `*` for all models. */
+export function providerLimitsSchema(z) {
+  return z.object({
+    models: z.dict(limitSchema(z)).default({})
+      .description('Limits keyed by model id; "*" applies to every model of the provider.'),
+  });
+}
+
+/**
+ * This entry's Config. `limits` (0.2) and `providers` (0.1.x) are volatile:
+ * the plugin page edits them and changes apply to the next request without a
+ * restart. A provider in `limits` overrides its 0.1.x `providers` rule.
  */
 export function createConfig(z) {
   return z.object({
-    enabled: z.boolean().description('Set false to load the plugin without capping images.'),
+    enabled: z.boolean().description('Set false to load the plugin without limiting images.'),
     harnessEntry: z.string().description('Path of the running dsh CLI entry; detected automatically.'),
     allowUntestedHarness: z.boolean().description('Load on a DSH version outside the supported range (not recommended).'),
+    limits: z.dict(providerLimitsSchema(z)).default({}).volatile()
+      .description('Per-provider, per-model image limits (absent = off).'),
     providers: z.dict(ruleSchema(z)).default({}).volatile()
-      .description('Per-provider image long-edge caps (absent = off).'),
+      .description('0.1.x per-provider long-edge rules; superseded by limits.'),
   });
 }
 
@@ -191,12 +219,49 @@ export function wrapStore(store, scope, onCap = () => {}) {
   };
 }
 
-function rulesReader(config) {
-  const providers = config.providers;
-  if (providers !== null && typeof providers === 'object' && typeof providers.get === 'function') {
-    return { kind: 'plugin config (providers)', read: () => providers.get() };
-  }
-  throw new Error(`${LOG_PREFIX} this dsh offers no volatile plugin Config; refusing to load (DSH ${SUPPORTED_DSH_RANGE.min} or later is required)`);
+/**
+ * Install the image-count limit on the LLM runtime instance (the raw object
+ * behind Cordis's service proxy). `forAdapter(options, adapter)` is the last
+ * step before a request reaches the provider adapter, for plain and prepared
+ * calls alike (agent turns, retries, compaction). The `llm/stream` waterfall
+ * cannot replace the request (DSH dispatches its own copy), so this is where
+ * older images are swapped for DSH's offload placeholder.
+ * @param limitOf - `(provider, model) => maxImages | undefined`.
+ * @returns a disposer, or undefined when this DSH has no such seam.
+ */
+export function wrapRuntime(llm, limitOf, onLimit = () => {}) {
+  const raw = llm?.[ORIGINAL] ?? llm;
+  if (raw === null || typeof raw !== 'object' || typeof raw.forAdapter !== 'function') return undefined;
+  if (raw.forAdapter[WRAPPED] === true) return () => {};
+  const hadOwn = Object.hasOwn(raw, 'forAdapter');
+  const previous = raw.forAdapter;
+  const wrapper = function forAdapter(options, adapter) {
+    const out = previous.call(this, options, adapter);
+    let max;
+    try {
+      max = limitOf(out?.provider, out?.model);
+    } catch {
+      max = undefined;
+    }
+    if (max === undefined) return out;
+    const limited = limitImages(out.messages, max);
+    if (limited.messages === out.messages) return out;
+    onLimit(out.provider, out.model, limited.total, limited.kept);
+    const next = { ...out, messages: limited.messages };
+    return Object.isFrozen(out) ? Object.freeze(next) : next;
+  };
+  Object.defineProperty(wrapper, WRAPPED, { value: true });
+  raw.forAdapter = wrapper;
+  return () => {
+    if (raw.forAdapter !== wrapper) return;
+    if (hadOwn) raw.forAdapter = previous;
+    else delete raw.forAdapter;
+  };
+}
+
+function volatileReader(config, field) {
+  const value = config[field];
+  return value !== null && typeof value === 'object' && typeof value.get === 'function' ? () => value.get() : undefined;
 }
 
 export async function apply(ctx, config = {}) {
@@ -205,33 +270,39 @@ export async function apply(ctx, config = {}) {
   if (runtime.versionStatus !== 'tested') {
     ctx.logger.warn(`${LOG_PREFIX} dsh ${runtime.dshVersion ?? '(unknown)'} has not been tested with this plugin (tested dsh: ${TESTED_DSH_VERSIONS.join(', ')}); loading anyway`);
   }
-  const rules = rulesReader(config);
-  const scope = createScope();
-
-  const capOf = (provider, model) => {
+  const readLimits = volatileReader(config, 'limits');
+  const readLegacy = volatileReader(config, 'providers');
+  if (readLimits === undefined || readLegacy === undefined) {
+    throw new Error(`${LOG_PREFIX} this dsh offers no volatile plugin Config; refusing to load (DSH ${SUPPORTED_DSH_RANGE.min} or later is required)`);
+  }
+  const limitsOf = (provider, model) => {
     try {
-      return capFor(rules.read(), provider, model);
+      return resolveLimits(readLimits(), readLegacy(), provider, model);
     } catch {
       return undefined;
     }
   };
+  const scope = createScope();
 
   ctx.on('llm/stream', (options, next) => {
-    const cap = capOf(options?.provider, options?.model);
-    // No cap: pass the stream through untouched (byte-identical requests).
+    const cap = limitsOf(options?.provider, options?.model)?.maxImageEdge;
+    // No edge cap: pass the stream through untouched (byte-identical requests).
     if (cap === undefined) return next();
     return scope.wrap(cap, next());
   });
 
   // Log each (image, size) once per process; every turn resends old images.
   const logged = new Set();
-  const onCap = (ref, from, to, cap) => {
-    const key = `${ref?.attachmentId}:${to.width}x${to.height}`;
+  const once = (key, message) => {
     if (logged.has(key)) return;
     if (logged.size > 4096) logged.clear();
     logged.add(key);
-    ctx.logger.info(`${LOG_PREFIX} capped a request image ${from.width}×${from.height} → ${to.width}×${to.height} (max edge ${cap})`);
+    ctx.logger.info(message);
   };
+  const onCap = (ref, from, to, cap) => once(`edge:${ref?.attachmentId}:${to.width}x${to.height}`,
+    `${LOG_PREFIX} capped a request image ${from.width}×${from.height} → ${to.width}×${to.height} (max edge ${cap})`);
+  const onLimit = (provider, model, total, kept) => once(`count:${provider}/${model}:${total}:${kept}`,
+    `${LOG_PREFIX} sent the newest ${kept} of ${total} images to ${provider}/${model}; ${total - kept} older image(s) replaced by a placeholder`);
 
   // Follow the attachment store: re-wrap when it is (re)provided, restore on dispose.
   ctx.inject(['attachments'], inner => {
@@ -239,5 +310,12 @@ export async function apply(ctx, config = {}) {
     inner.effect(() => restore, 'dsh-image-edge-cap: attachments.readImageRequest wrapper');
   });
 
-  ctx.logger.info(`${LOG_PREFIX} image long-edge caps ready (default off; stored in ${rules.kind}; dsh ${runtime.dshVersion ?? '(unknown)'}); Settings → Image size`);
+  const restoreRuntime = wrapRuntime(ctx.llm, (provider, model) => limitsOf(provider, model)?.maxImages, onLimit);
+  if (restoreRuntime === undefined) {
+    ctx.logger.warn(`${LOG_PREFIX} this dsh has no LLM request seam (llm.forAdapter); "max images" limits are inactive, long-edge caps still apply`);
+  } else {
+    ctx.effect(() => restoreRuntime, 'dsh-image-edge-cap: llm.forAdapter image-count limit');
+  }
+
+  ctx.logger.info(`${LOG_PREFIX} image limits ready (default off; dsh ${runtime.dshVersion ?? '(unknown)'}); Plugins → dsh-image-edge-cap`);
 }

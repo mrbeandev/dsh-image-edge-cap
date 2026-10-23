@@ -1,8 +1,9 @@
 {
   "name": "dsh-image-edge-cap",
-  "version": "0.1.0",
-  "description": "Caps the longest side of images sent to chosen providers or models in DeepSeek Harness, with its own Settings tab",
+  "version": "0.2.0",
+  "description": "Limits the images sent to chosen providers or models in DeepSeek Harness: cap the longest side and the number of images per request, with its own plugin page",
   "author": "mrbeandev and contributors",
+  "icon": "./icon.svg",
   "type": "module",
   "main": "./index.mjs",
   "repository": {
@@ -31,8 +32,11 @@
     "llm",
     "images",
     "image-resize",
+    "image-limit",
     "anthropic",
     "claude",
+    "cloudflare",
+    "workers-ai",
     "vision"
   ],
   "scripts": {
@@ -48,6 +52,7 @@
   "files": [
     "index.mjs",
     "cap.mjs",
+    "icon.svg",
     "client/index.mjs",
     "lib/client.js",
     "scripts/*.mjs",
@@ -76,6 +81,7 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-api-session-controller"
       ]

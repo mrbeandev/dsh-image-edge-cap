@@ -112,9 +112,26 @@ test('settings saved live apply to the next request', { skip: !runtimeAvailable 
   }
 });
 
+test('per-model limits (0.2 form) saved live override the 0.1.x rule', { skip: !runtimeAvailable }, async () => {
+  const m = await mount({ 'a-router': { mode: 'all', models: [], maxImageEdge: 1000 } });
+  try {
+    assert.deepEqual(await first(m.stream('a-router', 'cc/x', [[2460, 392]])), [[1000, 159]], '0.1.x rule applies');
+    m.config.limits[Symbol.for('cosmokit.volatile.write')]({ 'a-router': { models: { '*': { maxImageEdge: 2000 }, 'cc/x': { maxImageEdge: 0 } } } });
+    assert.deepEqual(await first(m.stream('a-router', 'cc/x', [[2460, 392]])), [[2460, 392]], '0 turns the edge off for this model');
+    assert.deepEqual(await first(m.stream('a-router', 'cc/y', [[2460, 392]])), [[2000, 319]], 'other models use All models');
+  } finally {
+    await m.dispose();
+  }
+});
+
 test('Config rejects malformed rules', { skip: !runtimeAvailable }, async () => {
   const z = (await harnessModule('@deepseek-ai/schemastery')).default;
   const Config = plugin.createConfig(z);
+  assert.deepEqual(Config({ limits: { p: { models: { '*': { maxImages: 32 }, m: { maxImageEdge: 0 } } } } }).limits.get(),
+    { p: { models: { '*': { maxImages: 32 }, m: { maxImageEdge: 0 } } } });
+  for (const bad of [{ maxImageEdge: 5 }, { maxImageEdge: 20000 }, { maxImages: -1 }, { maxImages: 1.5 }, { maxImageEdge: '2000' }]) {
+    assert.throws(() => Config({ limits: { p: { models: { '*': bad } } } }), JSON.stringify(bad));
+  }
   assert.deepEqual(Config({ providers: { p: {} } }).providers.get(), { p: { mode: 'off', models: [], maxImageEdge: 2000 } });
   for (const bad of [{ mode: 'x' }, { maxImageEdge: 0 }, { maxImageEdge: 20000 }, { maxImageEdge: 1.5 }, { models: 'm' }]) {
     assert.throws(() => Config({ providers: { p: bad } }), JSON.stringify(bad));
@@ -182,7 +199,7 @@ test('wire level: real llm runtime + pi-ai adapter send capped images only to th
     const sent = async model => {
       captured.length = 0;
       for await (const chunk of ctx.get('llm').stream({ provider: 'mock', model, messages })) {
-        if (chunk.type === 'finish') assert.notEqual(chunk.reason?.type, 'error', JSON.stringify(chunk.reason));
+        if (chunk.type === 'finish') assert.notEqual(chunk.reason?.kind, 'error', JSON.stringify(chunk.reason));
       }
       assert.equal(captured.length, 1, 'one HTTP request');
       return captured[0].messages.flatMap(m => (Array.isArray(m.content) ? m.content : []))
@@ -193,6 +210,88 @@ test('wire level: real llm runtime + pi-ai adapter send capped images only to th
     assert.deepEqual(await sent('cx/gpt-mock'), [[390, 2475], [1280, 860]], 'other model of the same provider is unchanged');
     // Every turn resends history: the capped variant is served again (cache).
     assert.deepEqual(await sent('cc/claude-mock'), [[315, 2000], [1280, 860]]);
+  } finally {
+    await ctx.registry?.dispose?.();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    delete process.env.DSH_IMAGE_EDGE_CAP_TEST_KEY;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('wire level: max images keeps the newest distinct images for the selected model only (Cloudflare 32/33 case)', { skip: !runtimeAvailable }, async () => {
+  const z = (await harnessModule('@deepseek-ai/schemastery')).default;
+  const { Context } = await harnessModule('@deepseek-ai/cordis');
+  const llm = await harnessModule('@deepseek-ai/dsh-llm');
+  const pi = await harnessModule('@deepseek-ai/dsh-llm-pi-ai');
+  const { LocalAttachmentStore } = await harnessModule('@deepseek-ai/dsh-attachment-local');
+  // Mock Workers AI: rejects a request with more than 32 distinct images, as Cloudflare does.
+  const captured = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const json = JSON.parse(body);
+    captured.push(json);
+    const urls = json.messages.flatMap(m => (Array.isArray(m.content) ? m.content : [])).filter(p => p.type === 'image_url').map(p => p.image_url.url);
+    if (new Set(urls).size > 32) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ errors: [{ message: 'Invalid data for image - reason too many images in request (max 32)' }] }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify({ id: 'mock', object: 'chat.completion.chunk', created: 0, model: 'mock', choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise(resolve => server.listen(0, 'localhost', resolve));
+  const home = mkdtempSync(join(tmpdir(), 'dsh-image-edge-cap-count-'));
+  process.env.DSH_IMAGE_EDGE_CAP_TEST_KEY = 'fake-test-key';
+  const ctx = new Context();
+  try {
+    await ctx.plugin(llm.LlmRuntime);
+    await ctx.plugin(LocalAttachmentStore, { dshHome: home });
+    await ctx.plugin(pi, { providers: { cf: {
+      apiKeyEnv: 'DSH_IMAGE_EDGE_CAP_TEST_KEY', api: 'openai-completions',
+      baseURL: `http://localhost:${server.address().port}/v1`,
+      defaultInput: ['text', 'image'],
+      models: [{ id: 'ds-mock', name: 'DeepSeek mock' }, { id: 'glm-mock', name: 'GLM mock' }],
+    } } });
+    const config = plugin.createConfig(z)({ harnessEntry, limits: {} });
+    await ctx.plugin({ name: plugin.name, inject: plugin.inject, apply: plugin.apply }, config);
+
+    const store = ctx.get('attachments');
+    const refs = [];
+    for (let i = 0; i < 33; i += 1) refs.push((await store.saveImages([{ mediaType: 'image/png', data: await png(40 + i, 30) }]))[0]);
+    // 33 screenshots across turns (user + tool results), then one resent again.
+    const messages = refs.map((attachment, i) => llm.createUserMessage({ content: [{ type: 'text', text: `shot ${i}` }, { type: 'image', attachment }] }));
+    messages.push(llm.createUserMessage({ content: [{ type: 'text', text: 'again' }, { type: 'image', attachment: refs[32] }] }));
+    const send = async model => {
+      captured.length = 0;
+      let failure;
+      for await (const chunk of ctx.get('llm').stream({ provider: 'cf', model, messages })) {
+        if (chunk.type === 'finish' && chunk.reason?.kind === 'error') failure = chunk.reason.failure;
+      }
+      const parts = captured.at(-1).messages.flatMap(m => (Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content) }]));
+      const urls = parts.filter(p => p.type === 'image_url').map(p => p.image_url.url);
+      const placeholders = parts.filter(p => p.type === 'text' && /image omitted to fit request image limits/.test(p.text)).length;
+      return { failure, distinct: new Set(urls).size, placeholders };
+    };
+
+    // Without a rule: the request carries 33 distinct images and is rejected (the reported failure).
+    const before = await send('ds-mock');
+    assert.equal(before.distinct, 33);
+    // DSH classifies this 400 as INVALID_REQUEST (0.2.0-rc.2+) or CONTEXT_WINDOW_EXCEEDED (rc.1).
+    assert.ok(before.failure, 'the request is rejected');
+
+    config.limits[Symbol.for('cosmokit.volatile.write')]({ cf: { models: { 'ds-mock': { maxImages: 32 } } } });
+    const after = await send('ds-mock');
+    assert.equal(after.failure, undefined, 'the request now succeeds');
+    assert.equal(after.distinct, 32, 'the newest 32 distinct images are sent');
+    assert.equal(after.placeholders, 1, 'the oldest image is replaced by DSH\u2019s placeholder text');
+    const firstText = captured.at(-1).messages[0].content;
+    assert.match(typeof firstText === 'string' ? firstText : JSON.stringify(firstText), /shot 0[\s\S]*image omitted/, 'the dropped image is the oldest');
+
+    const other = await send('glm-mock');
+    assert.equal(other.distinct, 33, 'another model of the same provider is not limited');
+    assert.equal(other.placeholders, 0);
   } finally {
     await ctx.registry?.dispose?.();
     server.closeAllConnections();

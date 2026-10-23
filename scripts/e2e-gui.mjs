@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * Browser smoke test of the Settings → Image size tab against a running DSH
- * Web (use a disposable DSH_HOME; see LOCAL-SETUP.md). Drives a headless
- * Chrome over the DevTools protocol with Node built-ins only.
+ * Browser smoke test of this plugin's page (Plugins → dsh-image-edge-cap)
+ * against a running DSH Web. Use a disposable DSH_HOME (see LOCAL-SETUP.md).
+ * Drives a headless Chrome over the DevTools protocol with Node built-ins only.
  *
  *   DSH_E2E_URL='http://127.0.0.1:18765/?token=…' node scripts/e2e-gui.mjs
  *
- * Optional: CHROME=/path/to/chrome, DSH_E2E_SHOTS=/dir for screenshots,
- * DSH_E2E_PROVIDER=<route> to exercise a save on that provider,
- * DSH_E2E_EXPECT='<route>=<summary text>' to only verify a rule saved earlier
- * (for example after a server restart).
+ * Optional:
+ * - CHROME=/path/to/chrome, DSH_E2E_SHOTS=/dir for screenshots;
+ * - DSH_E2E_PROVIDER=<route> DSH_E2E_MODEL=<model id> to set, save and reload
+ *   limits on that provider (All models max edge 2000, the model's max images 32);
+ * - DSH_E2E_EXPECT='<route>=<summary text>' to only verify a provider summary
+ *   saved earlier (for example after a server restart);
+ * - DSH_E2E_ABSENT=1 to check the page is gone (after uninstall).
  */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -21,10 +24,13 @@ if (!url) {
   console.error('Set DSH_E2E_URL to the dsh web URL printed at startup (including ?token=…).');
   process.exit(2);
 }
+const PACKAGE = 'dsh-image-edge-cap';
 const chromePath = process.env.CHROME ?? 'google-chrome';
 const shots = process.env.DSH_E2E_SHOTS;
 const provider = process.env.DSH_E2E_PROVIDER;
+const model = process.env.DSH_E2E_MODEL;
 const expect = process.env.DSH_E2E_EXPECT;
+const absent = process.env.DSH_E2E_ABSENT === '1';
 const profileDir = mkdtempSync(join(tmpdir(), 'iec-chrome-'));
 const port = 9300 + Math.floor(Math.random() * 500);
 const chrome = spawn(chromePath, [
@@ -77,10 +83,12 @@ const waitFor = async (expression, timeout = 15000) => {
 };
 const shot = async name => {
   if (!shots) return;
+  // Keep DSH's one-time welcome dialog out of the screenshot.
+  if (await clickText('Continue')) await sleep(600);
   const res = await send('Page.captureScreenshot', { format: 'png' });
   writeFileSync(join(shots, `${name}.png`), Buffer.from(res.result.data, 'base64'));
 };
-/** Click the first element whose own text is exactly `label` (buttons, links, tabs). */
+/** Click the first visible element whose own text is exactly `label`. */
 const clickText = label => evaluate(`(() => {
   const want = ${JSON.stringify(label)};
   const all = [...document.querySelectorAll('button, a, [role="tab"], [role="menuitem"], [role="option"], li, div, span')];
@@ -89,90 +97,109 @@ const clickText = label => evaluate(`(() => {
   (el.closest('button, a, [role="tab"], [role="menuitem"], [role="option"]') ?? el).click();
   return true;
 })()`);
-const clickLabel = label => evaluate(`(() => {
-  const el = [...document.querySelectorAll('[aria-label], [title]')].find(e => (e.getAttribute('aria-label') ?? e.getAttribute('title') ?? '').toLowerCase() === ${JSON.stringify(label.toLowerCase())});
-  if (!el) return false; el.click(); return true;
+const PAGE = `document.querySelector('[data-${PACKAGE}]')`;
+const SECTION = route => `${PAGE}?.querySelector('[data-provider=' + JSON.stringify(${JSON.stringify(route)}) + ']')`;
+/** Set a React-controlled input's value and fire its change. */
+const typeInto = (selectorExpr, value) => evaluate(`(() => {
+  const input = ${selectorExpr};
+  if (!input) return false;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
 })()`);
+
+/** Open Plugins → this package's page. */
+async function openPage() {
+  // A fresh profile shows a one-time welcome dialog, sometimes a moment after load.
+  if (await waitFor(`[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Continue' && b.offsetParent !== null)`, 4000)) {
+    await clickText('Continue');
+    await sleep(800);
+  }
+  const panel = await clickText('Plugins');
+  await sleep(1500);
+  // Installed list → our package card.
+  const opened = await evaluate(`(() => {
+    const cands = [...document.querySelectorAll('button, a, [role="button"]')].filter(e => e.offsetParent !== null && e.textContent.includes(${JSON.stringify(PACKAGE)}));
+    const el = cands.sort((a, b) => a.textContent.length - b.textContent.length)[0];
+    if (!el) return false; el.click(); return true;
+  })()`);
+  return { panel, opened };
+}
 
 try {
   await send('Runtime.enable');
   await send('Page.enable');
   await send('Page.navigate', { url });
   check('DSH Web loads', await waitFor(`document.readyState === 'complete' && document.body.innerText.length > 50`, 30000));
-
-  const loaded = await waitFor(`(window.__DSH_BOOT__ ? JSON.stringify(window.__DSH_BOOT__) : document.documentElement.outerHTML).includes('dsh-image-edge-cap')`, 20000);
-  check('client bundle dsh-image-edge-cap is in the boot graph', loaded);
-
-  // A fresh profile shows a one-time welcome dialog; dismiss it.
-  await sleep(1000);
-  if (await clickText('Continue')) await sleep(800);
-  // Open Settings: try the common entry points.
-  let opened = await clickLabel('Settings') || await clickText('Settings');
-  if (!opened) opened = await evaluate(`(() => { location.hash = '#/settings'; return true; })()`);
   await sleep(1500);
-  const tab = await waitFor(`[...document.querySelectorAll('*')].some(e => e.children.length === 0 && e.textContent.trim() === 'Image size')`, 15000);
-  check('Settings shows an "Image size" tab', tab);
-  await shot('01-settings');
 
-  await clickText('Image size');
-  const page = await waitFor(`!!document.querySelector('#dsh-image-edge-cap-title')`, 15000);
-  check('Image size page renders its heading', page);
-  await sleep(1500);
-  await shot('02-image-size');
-
-  const state = await evaluate(`(() => {
-    const section = document.querySelector('#dsh-image-edge-cap-title')?.closest('section');
-    if (!section) return null;
-    const rows = [...section.querySelectorAll('li')].map(li => ({
-      name: li.querySelector('label')?.textContent ?? '',
-      mode: li.querySelector('select')?.value,
-      disabled: li.querySelector('select')?.disabled,
-    }));
-    return { text: section.innerText, rows };
-  })()`);
-  check('page lists providers', Boolean(state?.rows?.length), state ? `${state.rows.length} row(s): ${state.rows.map(r => r.name).join(', ')}` : 'no section');
-  if (!expect) check('every provider is Off by default', Boolean(state?.rows?.length) && state.rows.every(r => r.mode === 'off'));
-  if (expect) {
-    const [route, summary] = expect.split('=');
-    const kept = await waitFor(`[...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(route)}))?.textContent.includes(${JSON.stringify(summary)})`, 15000);
-    check(`saved rule for ${route} is still "${summary}"`, kept);
-  }
-  check('settings are writable (host plugin running)', Boolean(state?.rows?.length) && state.rows.every(r => r.disabled === false), state?.text?.includes('not running') ? 'host plugin not running' : '');
-  check('no undefined/NaN/empty labels', Boolean(state) && !/undefined|NaN|\[object/.test(state.text) && state.rows.every(r => r.name.trim() !== ''));
-
-  if (provider && state?.rows?.length) {
-    // Choose "Selected models", tick the first model, Apply, then confirm it persisted after reload.
-    const setSelect = await evaluate(`(() => {
-      const li = [...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(provider)}));
-      const select = li?.querySelector('select');
-      if (!select) return false;
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-      setter.call(select, 'selected');
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    check(`switch ${provider} to Selected models`, setSelect);
-    const models = await waitFor(`[...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(provider)}))?.querySelectorAll('input[type=checkbox]').length > 0`, 15000);
-    const modelNames = await evaluate(`[...[...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(provider)}))?.querySelectorAll('fieldset label') ?? []].map(l => l.textContent)`);
-    check('model checklist comes from the live model catalog', models, (modelNames ?? []).join(', '));
-    await evaluate(`[...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(provider)})).querySelector('input[type=checkbox]').click()`);
-    await sleep(300);
-    await evaluate(`[...[...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(provider)})).querySelectorAll('button')].find(b => b.textContent === 'Apply').click()`);
-    const saved = await waitFor(`[...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(provider)}))?.textContent.includes('1 model capped at 2000 px')`, 15000);
-    check('Apply saves the rule (summary updates)', saved);
-    await shot('03-saved');
-    const alert = await evaluate(`document.querySelector('section [role=alert]')?.textContent ?? ''`);
-    check('no save error shown', alert === '', alert);
-
-    await send('Page.reload');
-    await waitFor(`document.readyState === 'complete'`, 30000);
+  const nav = await openPage();
+  check('Plugins panel opens', nav.panel);
+  if (absent) {
+    const page = await waitFor(`!!${PAGE}`, 5000);
+    check('plugin page is gone after uninstall', !page && !nav.opened, nav.opened ? 'package still listed' : '');
+  } else {
+    check(`${PACKAGE} is listed under Plugins`, nav.opened);
+    const page = await waitFor(`!!${PAGE}`, 15000);
+    check('plugin page renders its limits section', page);
     await sleep(1500);
-    (await clickLabel('Settings')) || (await clickText('Settings'));
-    await waitFor(`[...document.querySelectorAll('*')].some(e => e.children.length === 0 && e.textContent.trim() === 'Image size')`, 15000);
-    await clickText('Image size');
-    const persisted = await waitFor(`[...document.querySelectorAll('section li')].find(li => li.textContent.includes(${JSON.stringify(provider)}))?.textContent.includes('1 model capped at 2000 px')`, 15000);
-    check('rule persists after reload', persisted);
-    await shot('04-after-reload');
+    await shot('01-page');
+
+    const state = await evaluate(`(() => {
+      const page = ${PAGE};
+      if (!page) return null;
+      const sections = [...page.querySelectorAll('[data-provider]')].map(li => ({
+        route: li.getAttribute('data-provider'),
+        text: li.querySelector('button')?.innerText ?? '',
+        open: li.querySelector('button')?.getAttribute('aria-expanded') === 'true',
+      }));
+      return { text: page.innerText, sections };
+    })()`);
+    check('page lists providers', Boolean(state?.sections?.length), state ? state.sections.map(s => s.route).join(', ') : 'no page');
+    check('settings are writable (host plugin running)', Boolean(state) && !/not running|read-only/.test(state.text));
+    check('no undefined/NaN/empty labels', Boolean(state) && !/undefined|NaN|\[object/.test(state.text));
+
+    if (expect) {
+      const [route, summary] = expect.split('=');
+      const kept = await waitFor(`(${SECTION(route)}?.innerText ?? '').includes(${JSON.stringify(summary)})`, 15000);
+      check(`provider ${route} shows "${summary}"`, kept, kept ? '' : await evaluate(`${SECTION(route)}?.innerText ?? '(missing)'`));
+    }
+
+    if (provider) {
+      const isOpen = await evaluate(`${SECTION(provider)}?.querySelector('button')?.getAttribute('aria-expanded') === 'true'`);
+      if (!isOpen) await evaluate(`${SECTION(provider)}?.querySelector('button')?.click()`);
+      const table = await waitFor(`!!${SECTION(provider)}?.querySelector('table')`, 10000);
+      const rows = await evaluate(`[...(${SECTION(provider)}?.querySelectorAll('tbody tr') ?? [])].map(tr => tr.getAttribute('data-model'))`);
+      check(`${provider}: per-model table lists All models + catalog models`, table && rows?.[0] === '*' && rows.length > 1, (rows ?? []).join(', '));
+      await shot('02-provider-open');
+      const row = id => `${SECTION(provider)}?.querySelector('tr[data-model=' + JSON.stringify(${JSON.stringify(id)}) + ']')`;
+      await typeInto(`${row('*')}?.querySelectorAll('input')[0]`, '2000');
+      if (model) await typeInto(`${row(model)}?.querySelectorAll('input')[1]`, '32');
+      await sleep(300);
+      const saved = await evaluate(`(() => { const b = [...(${SECTION(provider)}?.querySelectorAll('button') ?? [])].find(b => b.textContent === 'Save'); if (!b || b.disabled) return false; b.click(); return true; })()`);
+      check('Save is enabled after editing and clicked', saved);
+      const want = model ? 'all models ≤ 2000 px · 1 model set individually' : 'all models ≤ 2000 px';
+      const ok = await waitFor(`(${SECTION(provider)}?.innerText ?? '').includes(${JSON.stringify(want)})`, 15000);
+      check('saved limits show in the provider summary', ok, ok ? '' : await evaluate(`${SECTION(provider)}?.innerText ?? ''`));
+      const alert = await evaluate(`${PAGE}?.querySelector('[role=alert]')?.textContent ?? ''`);
+      check('no save error shown', alert === '', alert);
+      await shot('03-saved');
+
+      await send('Page.reload');
+      await waitFor(`document.readyState === 'complete'`, 30000);
+      await sleep(1500);
+      await openPage();
+      await waitFor(`!!${PAGE}`, 15000);
+      const persisted = await waitFor(`(${SECTION(provider)}?.innerText ?? '').includes(${JSON.stringify(want)})`, 15000);
+      check('limits persist after reload', persisted);
+      if (model) {
+        await evaluate(`(() => { const b = ${SECTION(provider)}?.querySelector('button'); if (b?.getAttribute('aria-expanded') !== 'true') b?.click(); })()`);
+        await sleep(500);
+        const cell = await evaluate(`${row(model)}?.querySelectorAll('input')[1]?.value`);
+        check(`${model} max images reads back 32`, cell === '32', String(cell));
+      }
+      await shot('04-after-reload');
+    }
   }
 
   const related = consoleErrors.filter(line => /image-edge-cap|edge-cap/i.test(String(line)));
